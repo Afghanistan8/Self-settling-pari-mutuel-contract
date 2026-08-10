@@ -28,7 +28,7 @@ for your sources.
 | --- | --- |
 | An oracle service pushes the score on-chain | `resolve()` reads the score **itself** via `gl.nondet.web.render()` and reaches validator consensus on it — no external reporter, no signed feed to trust. |
 | An admin decides the winner | The result is derived from the fetched web pages under `gl.eq_principle.strict_eq`; validators must **agree on the exact score** or nothing settles. |
-| An admin holds the pot and pays out | Funds live in the contract. `claim()` / `refund()` pay the caller their own entitlement. The one admin function (`mark_postponed`) **cannot move money** — it can only open the universal-refund path. |
+| An admin holds the pot and pays out | Funds live in the contract. `claim()` / `refund()` pay the caller their own entitlement. `mark_postponed()` is **permissionless and source-verified** — anyone can call it, but it only opens the universal-refund path when the sources *confirm* the fixture was called off. It can never move money to anyone. |
 | Someone must be trusted to *trigger* settlement | `resolve()` is `@gl.public.write` — **anyone** can call it. No privileged settler. |
 
 This is the distinction the GenLayer portal draws between "a better LLM response"
@@ -104,26 +104,55 @@ universal 1:1 refund instead of paying anyone:
 
 In both cases status becomes `refunding` and every staker can call `refund()`
 to reclaim exactly what they put in. The same path is used for real-world
-postponements (see `mark_postponed`).
+postponements (see [Betting deadline & postponements](#betting-deadline--postponements)).
 
 ---
 
-## The only admin power, and why it's safe
+## Betting deadline & postponements
 
-The constructor records the deployer as `admin`. That address can call exactly
-one state-changing function that users can't:
+Two time-based rules, both enforced against the **consensus transaction time**
+(`gl.message_raw["datetime"]`, part of the signed message and identical for
+every validator) versus the immutable on-chain `kickoff_ts` — no wall clock, no
+oracle. They close the two ways a market could be gamed around kickoff.
 
-**`mark_postponed()`** — flips a still-**open** match to the `refunding` state so
-stakers can withdraw. That is its *entire* effect. It:
+### Irreversible betting close at kickoff
 
-- cannot set a result,
-- cannot pay the admin (or anyone) a single wei,
-- cannot change the pools or reach any staker's stake,
-- is only callable while the match is still `open` (never after a winner is
-  decided, so it can't unwind a settled market).
+The constructor takes `kickoff_ts` (Unix epoch seconds). `submit_prediction()`
+reverts at or after that instant:
 
-The worst an abusive admin can do is force an *unnecessary refund* — which
-returns everyone's money. There is **no admin key that controls the pot.**
+```python
+if _now_epoch() >= int(self.kickoff_ts):
+    raise gl.vm.UserError("betting closed: match has kicked off")
+```
+
+So no stake can land once the match has started — and therefore never once the
+result is known. The deadline is fixture-specific and set at deploy time; it
+cannot be moved, and it is a superset of the existing `status`-gate (a resolved
+market is closed regardless of clock).
+
+### Verified, constrained postponements
+
+**`mark_postponed()`** moves a called-off fixture to the `refunding` path. It is
+**not an admin power** — it mirrors `resolve()`: permissionless to call, but it
+cannot be *asserted*, only *verified*. Three constraints are enforced on-chain:
+
+1. **Open only.** Callable solely while `open`, so it can never unwind a settled
+   market.
+2. **After kickoff + a grace window** (`POSTPONE_GRACE_SECS`, 3h). A postponement
+   cannot be declared before or during the match window, so it can't be used to
+   dodge a bet mid-play. By the time it's callable, the sources show either a
+   full-time score or an explicit postponement.
+3. **Sources must confirm it.** The same two scoreboards are rendered and an LLM
+   classifies the fixture as `postponed` / `finished` / `unknown` under
+   `gl.eq_principle.strict_eq`. Only an agreed `"postponed"` opens refunds;
+   `finished` or `unknown` **reverts** and leaves the market `open`. A losing
+   bettor therefore cannot convert a decided match into a refund.
+
+Its only reachable outcome is a universal 1:1 refund. Nobody — caller
+included — can be paid a *result* this way. Each call increments the on-chain
+`postpone_attempts` counter (an anti-grief signal, mirroring `resolve_attempts`).
+
+There is **no admin key that controls the pot** anywhere in this contract.
 
 ---
 
@@ -132,12 +161,19 @@ returns everyone's money. There is **no admin key that controls the pot.**
 ### Constructor
 
 ```python
-PredictionMarket(team1: str, team2: str, game_date: str)
+PredictionMarket(team1: str, team2: str, game_date: str, kickoff_ts: int)
 ```
 
 - `team1` / `team2` — home / away names, spelled as your **primary source**
   spells them (BBC Sport). The resolver normalizes common variants anyway.
 - `game_date` — `YYYY-MM-DD`. Used to build both scoreboard URLs.
+- `kickoff_ts` — kickoff as **Unix epoch seconds (UTC)**. The betting deadline:
+  `submit_prediction()` reverts at or after this instant. It should match
+  `game_date` (same fixture), but the deadline is enforced from `kickoff_ts`.
+
+The constructor also records the deployer as `admin` — kept only as a
+deployer-of-record label for `get_match_info()`. **It grants no privileged
+powers**; every state-changing function is permissionless.
 
 The primary/secondary resolution URLs are derived from `game_date` in the
 constructor (BBC + ESPN). To retarget the contract to a different sport or
@@ -147,17 +183,17 @@ source, change those two lines.
 
 | Method | Who | What it does |
 | --- | --- | --- |
-| `submit_prediction(pick)` *(payable)* | anyone, while `open` | Stake ≥ 2 GEN on `"home"`/`"draw"`/`"away"`. One prediction per address. |
+| `submit_prediction(pick)` *(payable)* | anyone, while `open` **and before kickoff** | Stake ≥ 2 GEN on `"home"`/`"draw"`/`"away"`. One prediction per address. Reverts at/after `kickoff_ts`. |
 | `resolve()` | **anyone**, while `open` | Reads the sources, reaches consensus, settles or refunds. |
 | `claim()` | a staker, when `resolved` | Pays the caller their pari-mutuel share (no-op if they lost). |
 | `refund()` | a staker, when `refunding` | Returns the caller's original stake 1:1. |
-| `mark_postponed()` | **admin only**, while `open` | Opens the universal-refund path. Cannot move funds. |
+| `mark_postponed()` | **anyone**, while `open`, after kickoff + grace | Source-verified: opens the universal-refund path **only if** the sources confirm the fixture was postponed. Cannot move funds. |
 
 ### Views (free reads)
 
 | Method | Returns |
 | --- | --- |
-| `get_match_info()` | teams, date, status, result, final score, admin, `resolve_attempts` |
+| `get_match_info()` | teams, date, `kickoff_ts`, status, result, final score, admin, `resolve_attempts`, `postpone_attempts` |
 | `get_pools()` | `home` / `draw` / `away` / `total` pool sizes (wei) |
 | `get_my_prediction(user)` | that address's pick, stake, and claimed flag |
 | `expected_payout(user)` | hypothetical payout if the user's current pick wins |
@@ -168,18 +204,19 @@ source, change those two lines.
 ## Lifecycle
 
 ```
-deploy(team1, team2, date)
+deploy(team1, team2, date, kickoff_ts)
         │  status = open
         ▼
-submit_prediction(pick) + stake     ← many users, one pick each
-        │
+submit_prediction(pick) + stake     ← many users, one pick each, BEFORE kickoff
+        │                             (reverts at/after kickoff_ts)
         ▼
 resolve()  ← anyone, after kickoff
         │
    ┌────┴───────────────┐
    ▼                    ▼
 status = resolved   status = refunding
-(winners → claim)   (postponed, or all/none correct → refund)
+(winners → claim)   (all/none correct, OR source-verified
+                     mark_postponed after kickoff+grace → refund)
 ```
 
 ---
@@ -196,13 +233,14 @@ import { testnetBradbury } from "genlayer-js/chains";
 
 const client = createClient({ chain: testnetBradbury, account, provider });
 
-// 1. Deploy one market for a fixture
+// 1. Deploy one market for a fixture. kickoff_ts is Unix epoch seconds (UTC);
+//    2026-08-21T19:00:00Z = 1787338800 — the on-chain betting deadline.
 const address = await client.deployContract({
   code,                                   // contents of prediction_market.py
-  args: ["Arsenal", "Coventry City", "2026-08-21"],
+  args: ["Arsenal", "Coventry City", "2026-08-21", 1787338800],
 });
 
-// 2. Stake 2 GEN on the home side
+// 2. Stake 2 GEN on the home side (only before kickoff)
 await client.writeContract({
   address, functionName: "submit_prediction", args: ["home"],
   value: 2_000_000_000_000_000_000n,
@@ -224,13 +262,20 @@ await client.writeContract({ address, functionName: "claim", args: [] });
 
 ## Reference deployment (GenLayer Bradbury testnet)
 
-This exact contract is live on Bradbury as the **Arsenal vs Coventry City**
+A reference instance is live on Bradbury as the **Arsenal vs Coventry City**
 market (matchday 1, 2026-08-21):
 
 - **`0x9c7D8791659f8F4957fC1B7130eaB78755FEe4aA`**
 - Explorer: <https://explorer-bradbury.genlayer.com/address/0x9c7D8791659f8F4957fC1B7130eaB78755FEe4aA>
 
-It is one of 50 identical instances (one per fixture) powering
+> **Note:** this reference instance was deployed from the previous revision
+> (3-argument constructor, before the `kickoff_ts` betting deadline and the
+> source-verified `mark_postponed`). The current source in this repo adds a
+> 4th constructor argument; markets deployed from it are not ABI-compatible
+> with that address. Redeploying the live EPL '27 Predict set to this revision
+> is a separate step.
+
+It is one of 50 instances (one per fixture) powering
 [EPL '27 Predict](https://epl27-predict-web.vercel.app).
 
 ---
