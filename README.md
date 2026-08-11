@@ -263,20 +263,16 @@ await client.writeContract({ address, functionName: "claim", args: [] });
 ## Reference deployment (GenLayer Bradbury testnet)
 
 A reference instance is live on Bradbury as the **Arsenal vs Coventry City**
-market (matchday 1, 2026-08-21):
+market (matchday 1, kickoff `2026-08-21T19:00:00Z` = `1787338800`):
 
-- **`0x9c7D8791659f8F4957fC1B7130eaB78755FEe4aA`**
-- Explorer: <https://explorer-bradbury.genlayer.com/address/0x9c7D8791659f8F4957fC1B7130eaB78755FEe4aA>
+- **`0x7725D977c1a8F1459e797b995F1E36D014a8Ca6d`**
+- Explorer: <https://explorer-bradbury.genlayer.com/address/0x7725D977c1a8F1459e797b995F1E36D014a8Ca6d>
 
-> **Note:** this reference instance was deployed from the previous revision
-> (3-argument constructor, before the `kickoff_ts` betting deadline and the
-> source-verified `mark_postponed`). The current source in this repo adds a
-> 4th constructor argument; markets deployed from it are not ABI-compatible
-> with that address. Redeploying the live EPL '27 Predict set to this revision
-> is a separate step.
-
-It is one of 50 instances (one per fixture) powering
-[EPL '27 Predict](https://epl27-predict-web.vercel.app).
+It was deployed from the **exact source in this repo** — the 4-argument
+constructor `(team1, team2, game_date, kickoff_ts)` — so `get_match_info()`
+reads back the `kickoff_ts` betting deadline and the `postpone_attempts`
+counter that this revision adds. It is one of 50 instances (one per fixture)
+powering [EPL '27 Predict](https://epl27-predict-web.vercel.app).
 
 ---
 
