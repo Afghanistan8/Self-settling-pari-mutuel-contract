@@ -134,7 +134,7 @@ market is closed regardless of clock).
 
 **`mark_postponed()`** moves a called-off fixture to the `refunding` path. It is
 **not an admin power** — it mirrors `resolve()`: permissionless to call, but it
-cannot be *asserted*, only *verified*. Three constraints are enforced on-chain:
+cannot be *asserted*, only *verified*. The constraints enforced on-chain:
 
 1. **Open only.** Callable solely while `open`, so it can never unwind a settled
    market.
@@ -142,11 +142,30 @@ cannot be *asserted*, only *verified*. Three constraints are enforced on-chain:
    cannot be declared before or during the match window, so it can't be used to
    dodge a bet mid-play. By the time it's callable, the sources show either a
    full-time score or an explicit postponement.
-3. **Sources must confirm it.** The same two scoreboards are rendered and an LLM
-   classifies the fixture as `postponed` / `finished` / `unknown` under
-   `gl.eq_principle.strict_eq`. Only an agreed `"postponed"` opens refunds;
-   `finished` or `unknown` **reverts** and leaves the market `open`. A losing
-   bettor therefore cannot convert a decided match into a refund.
+3. **Each source is classified independently, and conflicts are rejected.** Both
+   scoreboards are rendered and one LLM classifies **each** source on its own —
+   `postponed` / `finished` / `unknown` (plus `unavailable` for a missing
+   secondary) — returning `{primary_status, secondary_status, primary_explicit}`
+   under `gl.eq_principle.strict_eq`. The fields are constrained enums/bools (no
+   free text), so validators reach byte-exact consensus. The contract then
+   enforces, deterministically:
+   - **A `finished` result on *either* source reverts.** This rejects a plainly
+     finished match *and* a conflict where one source says postponed and the
+     other shows a full-time score. Refunds never open when any source reports a
+     result — a losing bettor cannot convert a decided match into a refund.
+   - **The primary (authoritative) source must itself say `postponed`.**
+   - **The secondary must agree.** If the secondary is `postponed`, refunds open.
+     If the secondary is `unavailable`, the contract falls back to **primary-only,
+     but only when the primary is *explicit*** (its text carries a postponed /
+     called-off / cancelled / suspended / abandoned wording, not merely a missing
+     score); otherwise the market stays `open`. Any other combination (e.g.
+     secondary `unknown`) also stays `open`.
+
+   Suspended / abandoned / called-off fixtures with **no full-time score** are
+   treated as postponed; a match that kicked off is only postponable if a source
+   **explicitly** states it was abandoned / not completed. The guiding rule is
+   *prefer safety*: any ambiguity or conflict leaves the market `open` so it can
+   still resolve normally later.
 
 Its only reachable outcome is a universal 1:1 refund. Nobody — caller
 included — can be paid a *result* this way. Each call increments the on-chain
