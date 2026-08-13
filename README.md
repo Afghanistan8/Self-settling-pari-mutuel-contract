@@ -284,14 +284,34 @@ await client.writeContract({ address, functionName: "claim", args: [] });
 A reference instance is live on Bradbury as the **Arsenal vs Coventry City**
 market (matchday 1, kickoff `2026-08-21T19:00:00Z` = `1787338800`):
 
-- **`0x7725D977c1a8F1459e797b995F1E36D014a8Ca6d`**
-- Explorer: <https://explorer-bradbury.genlayer.com/address/0x7725D977c1a8F1459e797b995F1E36D014a8Ca6d>
+- **`0xb68609B2dBCFD3668333AC29b42f57a3B5b47326`**
+- Explorer: <https://explorer-bradbury.genlayer.com/address/0xb68609B2dBCFD3668333AC29b42f57a3B5b47326>
 
 It was deployed from the **exact source in this repo** — the 4-argument
 constructor `(team1, team2, game_date, kickoff_ts)` — so `get_match_info()`
 reads back the `kickoff_ts` betting deadline and the `postpone_attempts`
 counter that this revision adds. It is one of 50 instances (one per fixture)
 powering [EPL '27 Predict](https://epl27-predict-web.vercel.app).
+
+### Deployment evidence
+
+- **Source:** this repository, commit
+  [`3217419`](https://github.com/Afghanistan8/Self-settling-pari-mutuel-contract/commit/3217419)
+  (v0.3.1 — kickoff betting deadline + permissionless, source-verified
+  `mark_postponed()`).
+- **Deployed address:** `0xb68609B2dBCFD3668333AC29b42f57a3B5b47326`
+- **Explorer:** <https://explorer-bradbury.genlayer.com/address/0xb68609B2dBCFD3668333AC29b42f57a3B5b47326>
+- **Deploy tx:** `0x0d4ed58b55dacba55ded00f33d0a2898849805f1f78566a941ec719b18af9e81`
+- **Verification:** `genlayer code 0xb68609B2dBCFD3668333AC29b42f57a3B5b47326`
+  returns a source that diffs byte-identical to
+  [`prediction_market.py`](./prediction_market.py) at commit `3217419`, and
+  `get_match_info()` on the deployed contract returns both `kickoff_ts` and
+  `postpone_attempts` — fields only present on this revision, confirming the
+  bytecode matches the current source and not the older, pre-deadline
+  revision previously listed here.
+- **Features present on this deployment:** kickoff betting deadline
+  (`submit_prediction()` reverts at/after `kickoff_ts`) + permissionless,
+  source-verified `mark_postponed()` (no admin refund power).
 
 ---
 
