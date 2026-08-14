@@ -28,7 +28,7 @@ for your sources.
 | --- | --- |
 | An oracle service pushes the score on-chain | `resolve()` reads the score **itself** via `gl.nondet.web.render()` and reaches validator consensus on it — no external reporter, no signed feed to trust. |
 | An admin decides the winner | The result is derived from the fetched web pages under `gl.eq_principle.strict_eq`; validators must **agree on the exact score** or nothing settles. |
-| An admin holds the pot and pays out | Funds live in the contract. `claim()` / `refund()` pay the caller their own entitlement. `mark_postponed()` is **permissionless and source-verified** — anyone can call it, but it only opens the universal-refund path when the sources *confirm* the fixture was called off. It can never move money to anyone. |
+| An admin holds the pot and pays out | Funds live in the contract. `claim()` / `refund()` pay the caller their own entitlement. `mark_postponed()` is **permissionless and source-verified** — anyone can call it, but it only opens the universal-refund path when the sources *confirm* the fixture was called off. `mark_expired()` is the same idea for the case where the sources never confirm anything at all — a time-based fail-safe, not an admin override. Neither can ever move money to anyone but stakers reclaiming their own stake. |
 | Someone must be trusted to *trigger* settlement | `resolve()` is `@gl.public.write` — **anyone** can call it. No privileged settler. |
 
 This is the distinction the GenLayer portal draws between "a better LLM response"
@@ -171,6 +171,50 @@ Its only reachable outcome is a universal 1:1 refund. Nobody — caller
 included — can be paid a *result* this way. Each call increments the on-chain
 `postpone_attempts` counter (an anti-grief signal, mirroring `resolve_attempts`).
 
+### Terminal-timeout fail-safe: guaranteed fund liveness
+
+`resolve()` and `mark_postponed()` are both **source-dependent** — they only
+succeed once BBC/ESPN render and an LLM classifies them clearly. That is the
+right design for *deciding* an outcome, but taken alone it has a liveness
+gap: if both scoreboards became permanently unreachable, or the reported
+result stayed perpetually ambiguous or conflicting, **neither path could ever
+fire**, and every stake would be stranded in the contract with no way out.
+
+**`mark_expired()`** closes that gap. It is the one function in the contract
+that reads **no external source at all** — it is a pure function of on-chain
+time, comparing the immutable `kickoff_ts` to the same consensus transaction
+clock used everywhere else:
+
+```python
+if _now_epoch() < int(self.kickoff_ts) + MARKET_TIMEOUT_SECS:
+    raise gl.vm.UserError("too early: market has not exceeded the terminal timeout")
+```
+
+- **Permissionless**, like `resolve()` and `mark_postponed()` — anyone may
+  call it.
+- **Callable only while `open`**, so it can never unwind a settled market or
+  a market already in the refund path.
+- **`MARKET_TIMEOUT_SECS` is 14 days after kickoff** — deliberately far
+  longer than any realistic settlement or postponement cycle (a full match is
+  ~2h, the postponement grace window is 3h, and a genuinely slow or
+  temporarily-down scoreboard normally recovers within hours to days). This
+  means it can never preempt a legitimate `resolve()` or `mark_postponed()`
+  call; it only becomes callable once those paths have plainly had every
+  reasonable chance to succeed and didn't.
+- **Its only reachable outcome is a universal 1:1 refund**, exactly like
+  `mark_postponed()` — it cannot pay anyone a decided result, including the
+  caller. It deliberately does **not** check the sources first, so it fires
+  even if a source *would* show a finished result once queried: the
+  guarantee it provides is that funds are never lockable forever, and that
+  guarantee has to hold even in the pathological case a source is broken in
+  a way that just happens to look "finished" without ever reaching
+  consensus.
+
+Together, every stake has a bounded worst case: paid out or refunded by
+`resolve()`, refunded by a confirmed `mark_postponed()`, or — at the
+absolute latest — refunded by `mark_expired()` 14 days after kickoff. No
+stake can be locked in this contract forever.
+
 There is **no admin key that controls the pot** anywhere in this contract.
 
 ---
@@ -207,6 +251,7 @@ source, change those two lines.
 | `claim()` | a staker, when `resolved` | Pays the caller their pari-mutuel share (no-op if they lost). |
 | `refund()` | a staker, when `refunding` | Returns the caller's original stake 1:1. |
 | `mark_postponed()` | **anyone**, while `open`, after kickoff + grace | Source-verified: opens the universal-refund path **only if** the sources confirm the fixture was postponed. Cannot move funds. |
+| `mark_expired()` | **anyone**, while `open`, after kickoff + `MARKET_TIMEOUT_SECS` (14 days) | Fail-safe: forces the refund path with **no source check** once the match is far past any realistic settlement window — guarantees funds are never locked forever. Cannot move funds. |
 
 ### Views (free reads)
 
@@ -235,7 +280,8 @@ resolve()  ← anyone, after kickoff
    ▼                    ▼
 status = resolved   status = refunding
 (winners → claim)   (all/none correct, OR source-verified
-                     mark_postponed after kickoff+grace → refund)
+                     mark_postponed after kickoff+grace, OR
+                     mark_expired after kickoff+14d → refund)
 ```
 
 ---
@@ -284,34 +330,37 @@ await client.writeContract({ address, functionName: "claim", args: [] });
 A reference instance is live on Bradbury as the **Arsenal vs Coventry City**
 market (matchday 1, kickoff `2026-08-21T19:00:00Z` = `1787338800`):
 
-- **`0xb68609B2dBCFD3668333AC29b42f57a3B5b47326`**
-- Explorer: <https://explorer-bradbury.genlayer.com/address/0xb68609B2dBCFD3668333AC29b42f57a3B5b47326>
+- **`0x9498131AC9EbC1f80caF65B6DC04df7B5c18200e`**
+- Explorer: <https://explorer-bradbury.genlayer.com/address/0x9498131AC9EbC1f80caF65B6DC04df7B5c18200e>
 
 It was deployed from the **exact source in this repo** — the 4-argument
 constructor `(team1, team2, game_date, kickoff_ts)` — so `get_match_info()`
 reads back the `kickoff_ts` betting deadline and the `postpone_attempts`
-counter that this revision adds. It is one of 50 instances (one per fixture)
+counter, and its schema exposes `mark_expired()`, the terminal-timeout
+fail-safe this revision adds. It is one of 50 instances (one per fixture)
 powering [EPL '27 Predict](https://epl27-predict-web.vercel.app).
 
 ### Deployment evidence
 
 - **Source:** this repository, commit
-  [`3217419`](https://github.com/Afghanistan8/Self-settling-pari-mutuel-contract/commit/3217419)
-  (v0.3.1 — kickoff betting deadline + permissionless, source-verified
-  `mark_postponed()`).
-- **Deployed address:** `0xb68609B2dBCFD3668333AC29b42f57a3B5b47326`
-- **Explorer:** <https://explorer-bradbury.genlayer.com/address/0xb68609B2dBCFD3668333AC29b42f57a3B5b47326>
-- **Deploy tx:** `0x0d4ed58b55dacba55ded00f33d0a2898849805f1f78566a941ec719b18af9e81`
-- **Verification:** `genlayer code 0xb68609B2dBCFD3668333AC29b42f57a3B5b47326`
+  [`774dd20`](https://github.com/Afghanistan8/Self-settling-pari-mutuel-contract/commit/774dd20)
+  (v0.3.2 — kickoff betting deadline, permissionless source-verified
+  `mark_postponed()`, and the `mark_expired()` terminal-timeout fail-safe for
+  guaranteed fund liveness).
+- **Deployed address:** `0x9498131AC9EbC1f80caF65B6DC04df7B5c18200e`
+- **Explorer:** <https://explorer-bradbury.genlayer.com/address/0x9498131AC9EbC1f80caF65B6DC04df7B5c18200e>
+- **Deploy tx:** `0x9259c1178b1896e45657e6ae97b1be630ba84729a617ce11af9cd60be74bf7b8`
+- **Verification:** `genlayer code 0x9498131AC9EbC1f80caF65B6DC04df7B5c18200e`
   returns a source that diffs byte-identical to
-  [`prediction_market.py`](./prediction_market.py) at commit `3217419`, and
-  `get_match_info()` on the deployed contract returns both `kickoff_ts` and
-  `postpone_attempts` — fields only present on this revision, confirming the
-  bytecode matches the current source and not the older, pre-deadline
-  revision previously listed here.
+  [`prediction_market.py`](./prediction_market.py) at commit `774dd20`, and
+  `genlayer schema 0x9498131AC9EbC1f80caF65B6DC04df7B5c18200e` lists
+  `mark_expired` — present only on this revision — confirming the bytecode
+  matches the current source and not an earlier revision.
 - **Features present on this deployment:** kickoff betting deadline
-  (`submit_prediction()` reverts at/after `kickoff_ts`) + permissionless,
-  source-verified `mark_postponed()` (no admin refund power).
+  (`submit_prediction()` reverts at/after `kickoff_ts`), permissionless
+  source-verified `mark_postponed()`, and the permissionless, source-free
+  `mark_expired()` terminal-timeout fail-safe (no admin refund power
+  anywhere).
 
 ---
 
@@ -320,10 +369,14 @@ powering [EPL '27 Predict](https://epl27-predict-web.vercel.app).
 - **One match per contract.** Each fixture is its own instance, so a bug or a
   griefed resolution is blast-contained to that one match's pool — no shared
   state across markets. The trade-off is a deploy per fixture.
-- **Source dependency.** Resolution trusts that the BBC/ESPN scoreboards for the
-  date are reachable and show a finished score. If both are unavailable the
-  market simply stays `open` and can be resolved later — it never settles on
-  missing data.
+- **Source dependency, bounded.** Resolution trusts that the BBC/ESPN
+  scoreboards for the date are reachable and show a finished score; while
+  they're unavailable the market simply stays `open` and can be resolved
+  later — it never settles on missing data. If they became permanently
+  unreachable or perpetually ambiguous, `mark_expired()` bounds the worst
+  case to a refund 14 days after kickoff (see
+  [Terminal-timeout fail-safe](#terminal-timeout-fail-safe-guaranteed-fund-liveness))
+  — funds are never locked in this contract forever.
 - **Testnet.** Deployed on GenLayer Bradbury (chain 4221) with test GEN; this is
   a demonstration of the pattern, not audited for mainnet real-money use.
 - **`resolve()` cost.** Each call runs a web render + LLM prompt across
