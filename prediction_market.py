@@ -1,4 +1,4 @@
-# v0.3.1
+# v0.3.2
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 
 from genlayer import *
@@ -33,6 +33,22 @@ PICK_AWAY = "away"
 # full-time score (-> resolve) OR an explicit "Postponed" tag (-> refund),
 # and makes it impossible to declare a postponement before/during play.
 POSTPONE_GRACE_SECS = 10800
+
+# Absolute fail-safe against permanent fund lock. Every OTHER exit from OPEN
+# (resolve(), mark_postponed()) depends on gl.nondet.web.render() reaching the
+# BBC/ESPN pages and an LLM classifying them clearly; if both sources become
+# permanently unreachable, or the reported result stays perpetually ambiguous
+# or conflicting, neither of those paths can ever fire and every stake would
+# otherwise be stranded in the contract forever. mark_expired() is the escape
+# hatch: once the match is this stale, ANYONE may force it straight to the
+# refund path with no source read at all. The window is deliberately far
+# longer than any realistic settlement/postponement cycle (a full match is
+# ~2h; POSTPONE_GRACE_SECS is 3h; scoreboards that are merely slow or
+# temporarily down normally recover within hours-to-days) so it can never
+# preempt a genuine resolve() or mark_postponed() call — it only becomes
+# callable once those paths have plainly had every reasonable chance to
+# succeed and didn't.
+MARKET_TIMEOUT_SECS = 14 * 24 * 3600  # 14 days after kickoff
 
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 
@@ -528,6 +544,50 @@ Your response must be parseable JSON with no prefix or suffix.
             "primary_status": primary_status,
             "secondary_status": secondary_status,
             "agreement": agreement,
+        }
+
+    @gl.public.write
+    def mark_expired(self) -> dict[str, typing.Any]:
+        """
+        Fail-safe against permanent fund lock: force an OPEN match straight to
+        the refund path once it is far past any realistic settlement window —
+        no source read, no LLM, no consensus round required.
+
+        Every other exit from OPEN (resolve(), mark_postponed()) depends on
+        the BBC/ESPN pages rendering and being classified clearly. If BOTH
+        sources become permanently unreachable, or the reported result stays
+        perpetually ambiguous or conflicting, neither of those functions can
+        ever succeed and, without this escape hatch, every stake would be
+        locked in the contract with no way out.
+
+        This is deliberately the ONLY function in the contract that consults
+        no external source at all — it is a pure function of on-chain time:
+        the immutable kickoff_ts versus the consensus transaction time
+        (gl.message_raw["datetime"]), the same clock already used by the
+        betting deadline and mark_postponed(). MARKET_TIMEOUT_SECS is set far
+        longer than any realistic resolve()/mark_postponed() retry cycle, so
+        this can only fire once those paths have plainly had every reasonable
+        chance to work and didn't — it can never preempt a genuine
+        settlement or postponement.
+
+        Like mark_postponed(), its only reachable outcome is a universal 1:1
+        refund. It is permissionless (anyone may call it) and it can never pay
+        anyone a decided result — including the caller.
+        """
+        if self.status != STATUS_OPEN:
+            raise gl.vm.UserError("can only expire matches that are still open")
+
+        if _now_epoch() < int(self.kickoff_ts) + MARKET_TIMEOUT_SECS:
+            raise gl.vm.UserError(
+                "too early: market has not exceeded the terminal timeout"
+            )
+
+        self.status = STATUS_REFUNDING
+        return {
+            "status": self.status,
+            "reason": "terminal_timeout",
+            "kickoff_ts": self.kickoff_ts,
+            "market_timeout_secs": u256(MARKET_TIMEOUT_SECS),
         }
 
     @gl.public.write

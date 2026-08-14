@@ -1,8 +1,10 @@
 # Direct-mode tests for the self-settling pari-mutuel contract.
 #
-# Focus (GenLayer Steward request): the fixture-specific betting deadline and
-# the verifiable, constrained postponement policy — plus proof that the normal
-# resolve/claim path is untouched.
+# Focus (GenLayer Steward request): the fixture-specific betting deadline, the
+# verifiable, constrained postponement policy, and the terminal-timeout
+# fail-safe (mark_expired()) that bounds fund lock even if both scoreboards
+# become permanently unreachable or perpetually ambiguous — plus proof that
+# the normal resolve/claim path is untouched.
 #
 # Run:  python -m pytest tests/ -v      (uses the gltest pytest plugin)
 #   or: python tests/test_deadline_and_postpone.py   (standalone, no pytest)
@@ -24,6 +26,7 @@ CONTRACT = os.path.join(HERE, "..", "prediction_market.py")
 # Arsenal vs Coventry City, matchday 1 — kickoff 2026-08-21T19:00:00Z.
 KICKOFF_TS = 1787338800
 GRACE = 10800  # POSTPONE_GRACE_SECS in the contract (3h)
+TIMEOUT = 14 * 24 * 3600  # MARKET_TIMEOUT_SECS in the contract (14 days)
 TWO_GEN = 2_000_000_000_000_000_000
 
 
@@ -466,6 +469,88 @@ def test_postpone_secondary_unknown_stays_open(vm, c):
     assert c.get_match_info()["status"] == "open"
 
 
+# ========================================================================
+# TERMINAL TIMEOUT FAIL-SAFE: mark_expired()
+# (third steward request — fund-liveness if sources are permanently broken)
+# ========================================================================
+
+def test_expire_too_early_reverts(vm, c):
+    # Still well within the normal resolve()/mark_postponed() window -> must
+    # revert on time, regardless of source state (none mocked here at all,
+    # proving the time gate is checked before any source is ever touched).
+    _at(vm, KICKOFF_TS - 3600)
+    _stake(vm, c, "alice", "home")
+    _at(vm, KICKOFF_TS + GRACE + 60)
+    vm.sender = create_address("anyone")
+    with vm.expect_revert("too early"):
+        c.mark_expired()
+    assert c.get_match_info()["status"] == "open"
+
+
+def test_expire_after_timeout_opens_refunds(vm, c):
+    # Past the terminal timeout, with NO web/LLM mocks configured at all --
+    # if mark_expired() tried to read a source this would error out instead
+    # of reverting cleanly, so a clean pass proves it consults no source.
+    _at(vm, KICKOFF_TS - 3600)
+    _stake(vm, c, "alice", "home")
+    _stake(vm, c, "bob", "away")
+    _at(vm, KICKOFF_TS + TIMEOUT + 1)
+    vm.sender = create_address("anyone")
+    c.mark_expired()
+    assert c.get_match_info()["status"] == "refunding"
+    # Everyone can reclaim their own stake 1:1, exactly like mark_postponed().
+    vm.deal(vm._contract_address, 2 * TWO_GEN)
+    vm.sender = create_address("alice")
+    c.refund()
+    assert c.get_my_prediction(create_address("alice"))["claimed"] is True
+
+
+def test_expire_ignores_sources_even_if_they_say_finished(vm, c):
+    # Deliberate design point: once truly stale, mark_expired() does NOT
+    # consult BBC/ESPN at all, so it fires even if they'd show a finished
+    # score. This is the intended tradeoff -- funds must never be lockable
+    # forever, even by a source that resolve() can't get consensus on.
+    _at(vm, KICKOFF_TS - 3600)
+    _stake(vm, c, "alice", "home")
+    _at(vm, KICKOFF_TS + TIMEOUT + 1)
+    _mock_result(vm, winner=1)  # sources present and finished -- ignored
+    vm.sender = create_address("anyone")
+    c.mark_expired()
+    assert c.get_match_info()["status"] == "refunding"
+
+
+def test_expire_cannot_unwind_resolved(vm, c):
+    # Once resolved, mark_expired is refused (status gate) -- exactly like
+    # mark_postponed(), it can never unwind a settled market.
+    _at(vm, KICKOFF_TS - 3600)
+    _stake(vm, c, "alice", "home")
+    _stake(vm, c, "bob", "away")
+    _at(vm, KICKOFF_TS + 2 * 3600)
+    _mock_result(vm, winner=1)
+    vm.sender = create_address("cron")
+    c.resolve()
+    assert c.get_match_info()["status"] == "resolved"
+    _at(vm, KICKOFF_TS + TIMEOUT + 1)
+    vm.sender = create_address("loser")
+    with vm.expect_revert("still open"):
+        c.mark_expired()
+
+
+def test_expire_cannot_unwind_refunding(vm, c):
+    # Already refunding via a confirmed postponement -> mark_expired refuses
+    # too (same status gate; it's not a second, competing refund trigger).
+    _at(vm, KICKOFF_TS - 3600)
+    _stake(vm, c, "alice", "home")
+    _at(vm, KICKOFF_TS + GRACE + 60)
+    _mock_postponed_sources(vm, "postponed")
+    vm.sender = create_address("anyone")
+    c.mark_postponed()
+    assert c.get_match_info()["status"] == "refunding"
+    _at(vm, KICKOFF_TS + TIMEOUT + 1)
+    with vm.expect_revert("still open"):
+        c.mark_expired()
+
+
 # ---- pytest wrappers (so `pytest tests/` discovers them too) -------------
 
 def _make_pytest(fn):
@@ -499,6 +584,11 @@ _ALL = [
     test_postpone_missing_secondary_explicit_primary_opens_refunds,
     test_postpone_missing_secondary_not_explicit_stays_open,
     test_postpone_secondary_unknown_stays_open,
+    test_expire_too_early_reverts,
+    test_expire_after_timeout_opens_refunds,
+    test_expire_ignores_sources_even_if_they_say_finished,
+    test_expire_cannot_unwind_resolved,
+    test_expire_cannot_unwind_refunding,
 ]
 
 # Expose pytest-visible test_* functions at module scope.
